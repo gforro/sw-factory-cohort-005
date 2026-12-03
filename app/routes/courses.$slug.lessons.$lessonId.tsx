@@ -12,6 +12,13 @@ import {
 } from "~/lib/comments.server";
 import { defaultNotifications } from "~/lib/notifications.server";
 import {
+  deleteNote,
+  getNote,
+  isBookmarked,
+  saveNote,
+  toggleBookmark,
+} from "~/lib/saved.server";
+import {
   CommentThread,
   type RenderedComment,
 } from "~/components/comment-thread";
@@ -36,6 +43,7 @@ import {
 import { and, asc, desc, eq, or, sql } from "drizzle-orm";
 import { Button } from "~/components/ui/button";
 import { Card, CardContent } from "~/components/ui/card";
+import { Textarea } from "~/components/ui/textarea";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -44,16 +52,20 @@ import {
   ChevronRight,
   Circle,
   Clock,
+  Bookmark,
+  BookmarkCheck,
   Github,
   HelpCircle,
+  NotebookPen,
   MapPin,
+  Trash2,
   PlayCircle,
   ShieldAlert,
   XCircle,
   Trophy,
   RotateCcw,
 } from "lucide-react";
-import { cn, formatDuration } from "~/lib/utils";
+import { cn, formatDuration, formatRelativeTime } from "~/lib/utils";
 import { renderMarkdown } from "~/lib/markdown.server";
 import { YouTubePlayer } from "~/components/youtube-player";
 import { data, isRouteErrorResponse } from "react-router";
@@ -79,6 +91,11 @@ const createCommentSchema = z.object({
 const editCommentSchema = z.object({
   intent: z.literal("edit-comment"),
   commentId: z.coerce.number().int(),
+  body: z.string(),
+});
+
+// The length cap lives in saveNote, so the refusal message is the service's.
+const saveNoteSchema = z.object({
   body: z.string(),
 });
 
@@ -689,6 +706,13 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     ? await renderThread(getLessonThread(lessonId))
     : [];
 
+  // The Student's own Bookmark and Note on this Lesson. Both follow the same
+  // content-access bar as the discussion, and a signed-out visitor gets neither.
+  const studentId = canViewContent ? currentUserId : null;
+  const canSave = studentId !== null;
+  const bookmarked = studentId ? isBookmarked(db, studentId, lessonId) : false;
+  const note = studentId ? (getNote(db, studentId, lessonId) ?? null) : null;
+
   // Render lesson content from Markdown to HTML server-side
   const contentHtml = lesson.content
     ? await renderMarkdown(lesson.content)
@@ -783,6 +807,9 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     canViewContent,
     canModerate: access.isStaff,
     instructorName: instructor?.name ?? "your instructor",
+    canSave,
+    bookmarked,
+    note,
   };
 }
 
@@ -880,6 +907,40 @@ export async function action({ params, request }: Route.ActionArgs) {
     }
   }
 
+  // Bookmark and Note intents re-check content access here too, and scope the
+  // Lesson to this Course so a Lesson elsewhere can't be reached by its id.
+  if (
+    intent === "toggle-bookmark" ||
+    intent === "save-note" ||
+    intent === "delete-note"
+  ) {
+    await requireContentAccess(request, course.id);
+
+    const lesson = getLessonById(lessonId);
+    const mod = lesson ? getModuleById(lesson.moduleId) : undefined;
+    if (!lesson || !mod || mod.courseId !== course.id) {
+      throw data("Lesson not found", { status: 404 });
+    }
+
+    if (intent === "toggle-bookmark") {
+      return {
+        ok: true,
+        bookmarked: toggleBookmark(db, currentUserId, lessonId, new Date()),
+      };
+    }
+
+    if (intent === "delete-note") {
+      deleteNote(db, currentUserId, lessonId);
+      return { ok: true };
+    }
+
+    const parsed = parseFormData(formData, saveNoteSchema);
+    if (!parsed.success) {
+      return { ok: false, error: "Could not save that note." };
+    }
+    return saveNote(db, currentUserId, lessonId, parsed.data.body, new Date());
+  }
+
   if (intent === "mark-complete") {
     markLessonComplete(currentUserId, lessonId);
     return { success: true };
@@ -966,6 +1027,9 @@ export default function LessonViewer({ loaderData }: Route.ComponentProps) {
     canViewContent,
     canModerate,
     instructorName,
+    canSave,
+    bookmarked,
+    note,
   } = loaderData;
   const [autoplay, toggleAutoplay] = useAutoplay();
   const fetcher = useFetcher({ key: `mark-complete-${lesson.id}` });
@@ -1074,6 +1138,7 @@ export default function LessonViewer({ loaderData }: Route.ComponentProps) {
                 {formatDuration(lesson.durationMinutes, true, false, false)}
               </div>
             )}
+            {canSave && <BookmarkToggle bookmarked={bookmarked} />}
             {lesson.githubRepoUrl && (
               <a
                 href={lesson.githubRepoUrl}
@@ -1102,6 +1167,9 @@ export default function LessonViewer({ loaderData }: Route.ComponentProps) {
               onToggleAutoplay={toggleAutoplay}
             />
           )}
+
+          {/* Note — under the video, so the Student can write while watching */}
+          {canSave && <LessonNote note={note} />}
 
           {/* Lesson Content */}
           {contentHtml && (
@@ -1237,6 +1305,93 @@ export default function LessonViewer({ loaderData }: Route.ComponentProps) {
         </div>
       </div>
     </div>
+  );
+}
+
+function BookmarkToggle({ bookmarked }: { bookmarked: boolean }) {
+  const fetcher = useFetcher<{ ok: boolean }>();
+  const isSaving = fetcher.state !== "idle";
+
+  return (
+    <fetcher.Form method="post">
+      <input type="hidden" name="intent" value="toggle-bookmark" />
+      <Button type="submit" variant="outline" size="sm" disabled={isSaving}>
+        {bookmarked ? (
+          <BookmarkCheck className="mr-1.5 size-4" />
+        ) : (
+          <Bookmark className="mr-1.5 size-4" />
+        )}
+        {bookmarked ? "Bookmarked" : "Bookmark"}
+      </Button>
+    </fetcher.Form>
+  );
+}
+
+function LessonNote({
+  note,
+}: {
+  note: { body: string; updatedAt: string } | null;
+}) {
+  const fetcher = useFetcher<{ ok: boolean; error?: string }>();
+  const deleteFetcher = useFetcher<{ ok: boolean }>();
+  const isSaving = fetcher.state !== "idle";
+  const isDeleting = deleteFetcher.state !== "idle";
+  const error = fetcher.data?.error;
+
+  return (
+    <Card className="mb-8">
+      <CardContent className="space-y-3 pt-6">
+        <div className="flex items-center gap-2">
+          <NotebookPen className="size-4 text-muted-foreground" />
+          <h2 className="font-semibold">Your note</h2>
+        </div>
+
+        <fetcher.Form method="post" className="space-y-3">
+          <input type="hidden" name="intent" value="save-note" />
+          {/* Plain text. A Note is never rendered as Markdown. */}
+          {/* Keyed on the saved Note, so the box empties once it is deleted. */}
+          <Textarea
+            key={note?.updatedAt ?? "no-note"}
+            name="body"
+            rows={6}
+            defaultValue={note?.body ?? ""}
+            placeholder="Only you can read this."
+            className="resize-y"
+          />
+          <div className="flex items-center gap-3">
+            <Button type="submit" size="sm" disabled={isSaving || isDeleting}>
+              {isSaving ? "Saving..." : "Save note"}
+            </Button>
+            {note && (
+              <Button
+                type="submit"
+                form="delete-note"
+                variant="outline"
+                size="sm"
+                disabled={isSaving || isDeleting}
+              >
+                <Trash2 className="mr-1.5 size-4" />
+                {isDeleting ? "Deleting..." : "Delete note"}
+              </Button>
+            )}
+            {note && !error && (
+              <span
+                suppressHydrationWarning
+                className="text-xs text-muted-foreground"
+              >
+                Edited {formatRelativeTime(note.updatedAt)}
+              </span>
+            )}
+            {error && <span className="text-sm text-red-600">{error}</span>}
+          </div>
+        </fetcher.Form>
+
+        {/* Its own form, so deleting never submits the box's contents. */}
+        <deleteFetcher.Form id="delete-note" method="post" className="hidden">
+          <input type="hidden" name="intent" value="delete-note" />
+        </deleteFetcher.Form>
+      </CardContent>
+    </Card>
   );
 }
 
